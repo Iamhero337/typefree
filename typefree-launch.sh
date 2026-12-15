@@ -24,7 +24,7 @@ systemctl --user enable "$UNIT" >/dev/null 2>&1 || true
 
 if systemctl --user is-active --quiet "$UNIT"; then
     # Already up — the daemon won't re-announce itself, so confirm the click.
-    notify "Typefree is already running" "Hold Alt+Z to dictate"
+    notify "Typefree is already running" "Use your configured hotkey (default: Right Ctrl) to dictate"
 elif systemctl --user start "$UNIT" 2>/dev/null; then
     : # success — the daemon shows its own "🎤 ready" toast once the model loads
 else

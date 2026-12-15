@@ -254,7 +254,7 @@ if [ "$NEED_RELOGIN" -eq 1 ]; then
     say "     systemctl --user start typefree.service"
     say "     bash status.sh"
     say ""
-    say "After that: hold Alt+Z, speak, release. Text appears at your cursor."
+    say "After that: hold your hotkey (default: Right Ctrl), speak, release. Text appears at your cursor."
 else
     systemctl --user enable --now typefree.service 2>/dev/null || true
     sleep 2
@@ -263,7 +263,7 @@ else
         say "✅ Typefree is running!"
         say "========================================"
         say ""
-        say "🎙️  Hold Alt+Z, speak, release — text appears at your cursor."
+        say "🎙️  Hold your hotkey (default: Right Ctrl), speak, release — text appears at your cursor."
         say ""
         say "Commands:  bash status.sh | bash logs.sh | bash uninstall.sh"
     else

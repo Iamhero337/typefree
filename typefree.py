@@ -20,9 +20,11 @@ import time
 import queue
 import shutil
 import select
+import signal
 import logging
 import threading
 import subprocess
+import unicodedata
 
 import numpy as np
 import sounddevice as sd
@@ -56,10 +58,14 @@ DEFAULT_CONFIG = {
     "tray": True,           # show a system-tray icon (status + menu)
     "sample_rate": 16000,
     "device": "auto",       # auto | cuda | cpu  (auto = GPU when available)
+    "compute_type": "auto", # auto | float16 | int8_float16 | int8
     "keep_warm_s": 300,     # keep the model loaded this long after a dictation
                             # (instant repeat dictations); 0 = free RAM at once
     "type_delay_ms": 1,     # per-key delay for ydotool (its default, 20, types
                             # only ~25 chars/s — a long dictation took 15 s+)
+    "vad_threshold": 0.35,  # Silero VAD speech sensitivity (0.1-0.9; lower catches softer speech)
+    "initial_prompt": "",   # optional vocabulary/style prompt for Whisper
+    "hotwords": "",         # optional domain hotwords for faster-whisper
 }
 
 # freedesktop sound cues (played via paplay / pw-play).
@@ -129,11 +135,12 @@ def load_config():
         except Exception as e:
             log.warning("Could not read config (%s); using defaults", e)
     # env overrides (handy for the systemd unit)
-    cfg["hotkey"] = os.environ.get("TYPEFREE_HOTKEY", cfg["hotkey"]).lower()
-    cfg["modifier"] = os.environ.get("TYPEFREE_MODIFIER", cfg["modifier"]).lower()
-    cfg["mode"] = os.environ.get("TYPEFREE_MODE", cfg["mode"]).lower()
-    cfg["model"] = os.environ.get("TYPEFREE_MODEL", cfg["model"])
-    cfg["language"] = os.environ.get("TYPEFREE_LANGUAGE", cfg["language"])
+    cfg["hotkey"] = os.environ.get("TYPEFREE_HOTKEY", cfg["hotkey"]).strip().lower()
+    cfg["modifier"] = os.environ.get("TYPEFREE_MODIFIER", cfg["modifier"]).strip().lower()
+    cfg["mode"] = os.environ.get("TYPEFREE_MODE", cfg["mode"]).strip().lower()
+    cfg["model"] = os.environ.get("TYPEFREE_MODEL", cfg["model"]).strip()
+    cfg["language"] = os.environ.get("TYPEFREE_LANGUAGE", cfg["language"]).strip()
+    cfg["compute_type"] = os.environ.get("TYPEFREE_COMPUTE_TYPE", cfg["compute_type"]).strip().lower()
     return cfg
 
 # ---- transcription worker (separate process) ------------------------------
@@ -145,6 +152,53 @@ def load_config():
 
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
+# Map typographic Unicode punctuation emitted by Whisper to ASCII equivalents
+# because ydotool's ascii2keycode_map drops non-ASCII characters silently.
+_YDOTOOL_CHAR_MAP = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u2032": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2033": '"',
+    "\u2013": "-", "\u2014": "--", "\u2212": "-",
+    "\u2026": "...", "\u00a0": " ", "\u202f": " ", "\u2022": "-",
+})
+
+
+def normalize_for_ydotool(text):
+    """Return (ascii_text, lossy) safe for ydotool's ASCII keymap."""
+    mapped = text.translate(_YDOTOOL_CHAR_MAP)
+    ascii_text = (
+        unicodedata.normalize("NFKD", mapped)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    orig_nonspace = sum(1 for c in mapped if not c.isspace())
+    kept_nonspace = sum(1 for c in ascii_text if not c.isspace())
+    lossy = orig_nonspace > 0 and kept_nonspace < orig_nonspace * 0.5
+    return ascii_text, lossy
+
+
+def _resolve_cuda_computes(cfg):
+    """Return ordered CUDA compute types to try for the configured model."""
+    want = (cfg.get("compute_type") or "auto").lower()
+    if want != "auto":
+        return [want]
+    model_name = cfg.get("model", "").lower()
+    if "large" in model_name or "medium" in model_name:
+        # int8_float16 halves VRAM (~1.3 GB for large-v3-turbo) with same accuracy/speed
+        return ["int8_float16", "float16"]
+    return ["float16", "int8_float16"]
+
+
+def _is_cache_miss(err):
+    """True when local_files_only failed because the model isn't cached yet."""
+    name = type(err).__name__
+    msg = str(err).lower()
+    return (
+        isinstance(err, FileNotFoundError)
+        or "LocalEntryNotFound" in name
+        or "local_files_only" in msg
+        or "cannot find the requested files" in msg
+    )
+
 
 def _load_engine(cfg):
     """Load the fastest available Whisper engine. Returns (transcribe_fn, desc).
@@ -155,6 +209,9 @@ def _load_engine(cfg):
     """
     lang = None if cfg["language"] == "auto" else cfg["language"]
     want = cfg.get("device", "auto")
+    prompt = (cfg.get("initial_prompt") or "").strip() or None
+    hotwords = (cfg.get("hotwords") or "").strip() or None
+    vad_threshold = float(cfg.get("vad_threshold", 0.35))
     try:
         from faster_whisper import WhisperModel
     except ImportError:
@@ -164,9 +221,13 @@ def _load_engine(cfg):
         import ctranslate2
         devices = []
         if want in ("auto", "cuda") and ctranslate2.get_cuda_device_count() > 0:
-            devices.append(("cuda", "float16"))
+            for compute in _resolve_cuda_computes(cfg):
+                devices.append(("cuda", compute))
         if want in ("auto", "cpu") or not devices:
-            devices.append(("cpu", "int8"))
+            cpu_ct = (cfg.get("compute_type") or "auto").lower()
+            if cpu_ct in ("auto", "float16", "int8_float16"):
+                cpu_ct = "int8"
+            devices.append(("cpu", cpu_ct))
         threads = max(1, min(8, (os.cpu_count() or 2) // 2))
         last_err = None
         for device, compute in devices:
@@ -174,34 +235,51 @@ def _load_engine(cfg):
                 kw = dict(device=device, compute_type=compute, cpu_threads=threads)
                 try:  # skip the Hugging Face network round-trip when cached
                     model = WhisperModel(cfg["model"], local_files_only=True, **kw)
-                except Exception:
+                except Exception as cache_err:
+                    if not _is_cache_miss(cache_err):
+                        raise
                     log.info("downloading faster-whisper model '%s' (one-time) ...",
                              cfg["model"])
                     model = WhisperModel(cfg["model"], **kw)
                 beam = 5 if device == "cuda" else 1  # beam search is ~free on GPU
 
                 def transcribe(audio, model=model, beam=beam):
-                    segments, _ = model.transcribe(
-                        audio,
+                    kw_t = dict(
                         language=lang,
                         beam_size=beam,
                         # Silero VAD drops silence: faster, and it stops the
                         # "you" / "Thank you." hallucinations on empty clips.
                         vad_filter=True,
-                        no_speech_threshold=0.3,
-                        log_prob_threshold=-1.5,
-                        compression_ratio_threshold=2.8,
-                        condition_on_previous_text=True,
+                        vad_parameters=dict(
+                            threshold=vad_threshold,
+                            min_silence_duration_ms=500,
+                            speech_pad_ms=350,
+                        ),
+                        no_speech_threshold=0.6,
+                        log_prob_threshold=-1.0,
+                        compression_ratio_threshold=2.4,
+                        # False prevents runaway repetition loops on >30s audio
+                        condition_on_previous_text=False,
                         temperature=TEMPERATURES,
                     )
+                    if prompt:
+                        kw_t["initial_prompt"] = prompt
+                    if hotwords:
+                        kw_t["hotwords"] = hotwords
+                    segments, _ = model.transcribe(audio, **kw_t)
                     return "".join(s.text for s in segments).strip()
 
-                # warm-up pass: first CUDA call pays kernel/cuBLAS init costs
-                transcribe(np.zeros(16000, dtype=np.float32))
+                # Real warm-up pass with vad_filter=False so CUDA kernels/cuBLAS
+                # actually initialize now while the user is still speaking.
+                warm_segs, _ = model.transcribe(
+                    np.zeros(16000, dtype=np.float32),
+                    language=lang, beam_size=beam, vad_filter=False,
+                )
+                list(warm_segs)
                 return transcribe, f"faster-whisper {cfg['model']} on {device} ({compute})"
             except Exception as e:
                 last_err = e
-                log.warning("faster-whisper on %s failed: %s", device, e)
+                log.warning("faster-whisper on %s (%s) failed: %s", device, compute, e)
         log.warning("falling back to openai-whisper (%s)", last_err)
 
     import whisper
@@ -214,11 +292,12 @@ def _load_engine(cfg):
             audio,
             language=lang,
             fp16=(device == "cuda"),
-            no_speech_threshold=0.3,
-            logprob_threshold=-1.5,
-            compression_ratio_threshold=2.8,
-            condition_on_previous_text=True,
+            no_speech_threshold=0.6,
+            logprob_threshold=-1.0,
+            compression_ratio_threshold=2.4,
+            condition_on_previous_text=False,
             temperature=TEMPERATURES,
+            initial_prompt=prompt,
         )
         return result["text"].strip()
 
@@ -387,17 +466,35 @@ class Transcriber:
                     raise RuntimeError(payload)
                 return payload
 
-def find_keyboards():
-    """Return evdev devices that look like keyboards (have letter keys)."""
+def _is_keyboard_device(dev):
+    """True for physical keyboards; excludes virtual output devices like ydotoold."""
+    name = (dev.name or "").lower()
+    if "ydotoold" in name or "typefree" in name:
+        return False
+    if getattr(dev.info, "bustype", None) == ecodes.BUS_VIRTUAL:
+        return False
+    caps = dev.capabilities().get(ecodes.EV_KEY, [])
+    return ecodes.KEY_Z in caps and ecodes.KEY_LEFTALT in caps
+
+
+def find_keyboards(paths=None):
+    """Return evdev devices that look like keyboards (excluding virtual devices)."""
     kbds = []
-    for path in evdev.list_devices():
+    for path in (evdev.list_devices() if paths is None else paths):
         try:
             dev = evdev.InputDevice(path)
         except Exception:
             continue
-        caps = dev.capabilities().get(ecodes.EV_KEY, [])
-        if ecodes.KEY_Z in caps and ecodes.KEY_LEFTALT in caps:
-            kbds.append(dev)
+        try:
+            if _is_keyboard_device(dev):
+                kbds.append(dev)
+            else:
+                dev.close()
+        except Exception:
+            try:
+                dev.close()
+            except Exception:
+                pass
     return kbds
 
 
@@ -408,6 +505,7 @@ class Recorder:
         self._stream = None
         self._frames = []
         self._active = False
+        self._cb_cancelled = [True]
         self.blocks = 0  # audio callbacks so far; stays 0 when the mic is dead
 
     def start(self):
@@ -415,13 +513,19 @@ class Recorder:
             return
         self._frames = []
         self.blocks = 0
+        q = queue.Queue()
+        cancelled = [False]
+        self._q = q
+        self._cb_cancelled = cancelled
         self._active = True
 
         def cb(indata, frames, time_info, status):
+            if cancelled[0]:
+                return
             if status:
                 log.debug("audio status: %s", status)
             self.blocks += 1
-            self._q.put(indata.copy())
+            q.put(indata.copy())
 
         # A failed sound card can make PortAudio's open block for a long time.
         # Open in a helper thread so the hotkey thread never freezes; if the
@@ -441,6 +545,7 @@ class Recorder:
                 if not box.get("abandoned"):
                     box["stream"] = s
                     return
+            cancelled[0] = True
             s.abort()
             s.close()
 
@@ -451,6 +556,7 @@ class Recorder:
             stream = box.get("stream")
             if stream is None:
                 box["abandoned"] = True
+                cancelled[0] = True
         if stream is None:
             self._active = False
             raise box.get("err") or RuntimeError(
@@ -463,6 +569,7 @@ class Recorder:
         if not self._active:
             return None
         self._active = False
+        self._cb_cancelled[0] = True
         try:
             # stop() waits for in-flight buffers; if the capture device never
             # delivered any (e.g. the sound card failed to resume), it blocks
@@ -484,7 +591,9 @@ class Recorder:
                 break
         if not self._frames:
             return None
-        audio = np.concatenate(self._frames, axis=0).flatten()
+        audio = np.concatenate(self._frames, axis=0).flatten().astype(np.float32, copy=False)
+        if audio.size:
+            audio = audio - float(np.mean(audio))
         # handed straight to Whisper: no WAV file, no ffmpeg decode
         return np.clip(audio, -1.0, 1.0).astype(np.float32, copy=False)
 
@@ -495,7 +604,7 @@ class Typefree:
         self.key = KEYCODE.get(cfg["hotkey"], ecodes.KEY_Z)
         self.mods = MODIFIERS.get(cfg["modifier"], MODIFIERS["alt"])
         self.mode = cfg["mode"]
-        self.mod_down = False
+        self._held_mods = set()
         self.recording = False
         self.busy = False
         self.paused = False
@@ -556,8 +665,17 @@ class Typefree:
 
     # ---- output ---------------------------------------------------------
     def _type_text(self, text):
-        if not (self.cfg["type_out"] and self._have_ydotool):
-            return
+        if not self.cfg["type_out"]:
+            return True
+        if not self._have_ydotool:
+            return False
+        ascii_text, lossy = normalize_for_ydotool(text)
+        if lossy or not ascii_text.strip():
+            log.info("non-ASCII text cannot be typed via ydotool; copying to clipboard")
+            self._clip_text(text, force=True)
+            self._notify("📋 Copied to clipboard",
+                         "Non-ASCII text copied (paste with Ctrl+V)")
+            return False
         env = dict(os.environ)
         env.setdefault(
             "YDOTOOL_SOCKET",
@@ -566,32 +684,53 @@ class Typefree:
         # -d/-H: ydotool's 20 ms defaults cost 40 ms per character. Text goes
         # in via stdin (-f -), which also turns off backslash-escape parsing.
         delay = str(max(0, int(self.cfg.get("type_delay_ms", 1))))
-        timeout_s = 30 + len(text) * (2 * int(delay) + 5) / 1000
+        timeout_s = 30 + len(ascii_text) * (2 * int(delay) + 5) / 1000
         try:
-            subprocess.run(
+            res = subprocess.run(
                 ["ydotool", "type", "-d", delay, "-H", delay, "-f", "-"],
-                input=text.encode(), env=env, timeout=timeout_s,
+                input=ascii_text.encode("ascii"), env=env, timeout=timeout_s,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+            if res.returncode != 0:
+                err = res.stderr.decode(errors="replace").strip()
+                log.warning("ydotool type exited %d: %s", res.returncode, err)
+                self._clip_text(text, force=True)
+                self._notify("⚠️ Typing failed — copied to clipboard",
+                             err or "Check ydotoold.service", urgency="critical")
+                return False
+            return True
         except Exception as e:
             log.warning("ydotool type failed: %s", e)
+            self._clip_text(text, force=True)
+            self._notify("⚠️ Typing failed — copied to clipboard",
+                         str(e), urgency="critical")
+            return False
 
-    def _clip_text(self, text):
-        if not self.cfg["clipboard"]:
+    def _clip_text(self, text, force=False):
+        if not (self.cfg["clipboard"] or force):
             return
         try:
             if self._have_wlcopy:
-                subprocess.run(["wl-copy"], input=text.encode(), timeout=10)
+                subprocess.run(["wl-copy"], input=text.encode(), timeout=10, check=True)
             elif self._have_xclip:
                 subprocess.run(
                     ["xclip", "-selection", "clipboard"],
-                    input=text.encode(), timeout=10,
+                    input=text.encode(), timeout=10, check=True,
                 )
         except Exception as e:
             log.warning("clipboard copy failed: %s", e)
 
     # ---- recording lifecycle -------------------------------------------
+    def _prompt_hint(self, combo):
+        verb = "Press" if self.mode == "toggle" else "Hold"
+        return f"{verb} {combo} to dictate"
+
     def _start(self):
-        if self.recording or self.busy:
+        if self.recording:
+            return
+        if self.busy:
+            self._notify("⏳ Still transcribing…", "Wait a moment before dictating again")
+            self._play("empty")
             return
         self.recording = True
         self._rec_t0 = time.monotonic()
@@ -607,7 +746,8 @@ class Typefree:
         # load the model while the user is still speaking
         self.transcriber.prewarm()
         self._set_state("recording")
-        self._notify("🎙️ Listening…", "Speak now — release to type")
+        stop_hint = "press again to type" if self.mode == "toggle" else "release to type"
+        self._notify("🎙️ Listening…", f"Speak now — {stop_hint}")
         self._play("start")
         # A working mic delivers a block every few ms. If nothing has arrived
         # after a second, warn now instead of letting the user talk to nothing.
@@ -656,21 +796,29 @@ class Typefree:
                          len(audio) / self.cfg["sample_rate"])
                 if not self.transcriber.ready:
                     self._notify("⏳ Loading model…", "")
+                # Pad 200ms of trailing silence so final consonants/punctuation
+                # aren't clipped when the user releases the hotkey immediately.
+                pad = np.zeros(self.cfg["sample_rate"] // 5, dtype=np.float32)
+                padded = np.concatenate([audio, pad])
                 t = time.monotonic()
-                text = self.transcriber.transcribe(audio)
+                text = self.transcriber.transcribe(padded)
                 log.info("transcription took %.2fs", time.monotonic() - t)
                 if not text:
-                    log.info("(no speech detected)")
+                    rms = float(np.sqrt(np.mean(audio * audio)))
+                    peak = float(np.max(np.abs(audio)))
+                    log.info("(no speech detected; rms=%.4f peak=%.4f)", rms, peak)
                     self._notify("🔇 No speech detected", "")
                     self._play("empty")
                     return
                 log.info("📝 %s", text)
                 self._clip_text(text)
                 t = time.monotonic()
-                self._type_text(text)
+                typed_ok = self._type_text(text)
                 log.info("typed %d chars in %.2fs", len(text), time.monotonic() - t)
-                preview = text if len(text) <= 80 else text[:77] + "…"
-                self._notify("📝 Typed", preview)
+                if typed_ok or self.cfg["clipboard"]:
+                    preview = text if len(text) <= 80 else text[:77] + "…"
+                    label = "📝 Typed" if (self.cfg["type_out"] and typed_ok) else "📋 Copied"
+                    self._notify(label, preview)
             except Exception as e:
                 log.error("transcription error: %s", e)
                 self._notify("⚠️ Transcription failed", str(e), urgency="critical")
@@ -684,15 +832,18 @@ class Typefree:
     # ---- key handling ---------------------------------------------------
     def _on_key(self, code, value):
         # value: 1=down, 0=up, 2=autorepeat
-        if self.paused:
+        if self.paused and not self.recording:
             return
         if code in self.mods:
-            self.mod_down = value != 0
+            if value == 0:
+                self._held_mods.discard(code)
+            else:
+                self._held_mods.add(code)
             return
         if code != self.key:
             return
 
-        mod_ok = self.mod_down or not self.mods  # "none" modifier
+        mod_ok = bool(self._held_mods) or not self.mods  # "none" modifier
         if self.mode == "hold":
             if value == 1 and mod_ok:
                 self._start()
@@ -704,6 +855,17 @@ class Typefree:
                     self._stop_and_transcribe()
                 else:
                     self._start()
+
+    def shutdown(self):
+        """Clean up active audio stream and transcription worker on exit."""
+        try:
+            self.recorder.stop()
+        except Exception:
+            pass
+        try:
+            self.transcriber._kill()
+        except Exception:
+            pass
 
     def run(self):
         kbds = find_keyboards()
@@ -719,14 +881,22 @@ class Typefree:
             else f"{modname.capitalize()}+{keyname}"
         log.info("=" * 52)
         log.info("🎤 Typefree ready — %s (%s mode)", combo, self.mode)
-        log.info("Listening on %d keyboard(s)", len(kbds))
+        log.info("Listening on %d keyboard(s): %s",
+                 len(kbds), ", ".join(d.name for d in kbds))
         if not self._have_ydotool:
             log.warning("ydotool not found: text won't be typed at cursor")
         if self.cfg["notify"] and not self._notify_bin:
             log.warning("notify-send not found: no on-screen toasts "
                         "(install 'libnotify-bin')")
         log.info("=" * 52)
-        self._notify("🎤 Typefree ready", f"Hold {combo} to dictate")
+        self._notify("🎤 Typefree ready", self._prompt_hint(combo))
+
+        def _handle_sig(signum, frame):
+            self.shutdown()
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
 
         # Optional system-tray icon. Qt must own the main thread, so when the
         # tray is up the evdev loop runs in a background thread; otherwise the
@@ -742,20 +912,43 @@ class Typefree:
             self._evdev_loop(kbds)
 
     def _evdev_loop(self, kbds):
+        # Strictly passive listening (NEVER use dev.grab()).
         fds = {dev.fd: dev for dev in kbds}
+        known_paths = set(evdev.list_devices())
         while True:
-            r, _, _ = select.select(fds, [], [])
+            r, _, _ = select.select(fds, [], [], 3.0) if fds else ([], [], [])
+            disconnected = False
             for fd in r:
+                dev = fds.get(fd)
+                if dev is None:
+                    continue
                 try:
-                    for event in fds[fd].read():
+                    for event in dev.read():
                         if event.type == ecodes.EV_KEY:
                             self._on_key(event.code, event.value)
                 except OSError:
-                    # device disappeared (unplugged); drop it
+                    # device disappeared (unplugged); drop it cleanly
                     fds.pop(fd, None)
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
+                    disconnected = True
+            if disconnected and self.recording:
+                # Keyboard unplugged mid-hold: finish recording rather than hanging
+                self._stop_and_transcribe()
+            # Hotplug check: re-scan only if /dev/input/event* changed
+            current_paths = set(evdev.list_devices())
+            if current_paths != known_paths or not fds:
+                known_paths = current_paths
+                active_paths = {d.path for d in fds.values()}
+                new_paths = sorted(current_paths - active_paths)
+                for new_dev in find_keyboards(new_paths):
+                    log.info("Listening on new keyboard: %s", new_dev.name)
+                    fds[new_dev.fd] = new_dev
             if not fds:
-                log.error("All keyboards disconnected; exiting.")
-                os._exit(1)
+                log.error("All keyboards disconnected; waiting for reconnect...")
+                time.sleep(2.0)
 
     # ---- system tray ----------------------------------------------------
     @staticmethod
@@ -874,11 +1067,12 @@ class Typefree:
                 if checked:
                     daemon._notify("⏸️ Paused", "Dictation hotkey is off")
                 else:
-                    daemon._notify("▶️ Resumed", f"Hold {combo} to dictate")
+                    daemon._notify("▶️ Resumed", daemon._prompt_hint(combo))
 
             def _on_quit(self):
                 daemon._notify("🛑 Typefree stopped", "")
                 self.icon.hide()
+                daemon.shutdown()
                 os._exit(0)
 
             def run(self):

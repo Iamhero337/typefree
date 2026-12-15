@@ -105,16 +105,20 @@ Edit `~/.config/typefree/config.json`:
                           // like "rightctrl"/"rightalt"/"menu"/"pause"
   "modifier": "none",     // alt | ctrl | shift | super | none
   "mode": "hold",         // hold = hold-to-talk | toggle = press on/off
-  "model": "base",        // tiny | base | small | medium | large
+  "model": "base",        // tiny | base | small | medium | large | large-v3-turbo
   "language": "en",       // language code, or "auto" to detect
   "type_out": true,       // type at the cursor
   "clipboard": true,      // also copy to clipboard
   "sample_rate": 16000,
   "device": "auto",       // auto (GPU if available) | cuda | cpu
+  "compute_type": "auto", // auto | float16 | int8_float16 | int8
   "keep_warm_s": 300,     // keep the model loaded this long after a dictation;
                           // 0 = free the memory right away (a bit slower)
-  "type_delay_ms": 1      // per-key typing delay; raise to 5-10 if an app
+  "type_delay_ms": 1,     // per-key typing delay; raise to 5-10 if an app
                           // drops characters
+  "vad_threshold": 0.35,  // Silero VAD sensitivity (lower catches softer speech)
+  "initial_prompt": "",   // optional vocabulary/style prompt for Whisper
+  "hotwords": ""          // optional domain hotwords for faster-whisper
 }
 ```
 

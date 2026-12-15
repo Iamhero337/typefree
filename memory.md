@@ -299,3 +299,30 @@ immediately, e.g. the verification we used:
   2.5 s (100 s audio); cold-but-prewarmed 0.64 s; typing 492 chars in 1.07 s,
   verified byte-exact by grabbing *only* the ydotoold virtual device and decoding it.
 - **New config keys**: `device` (auto|cuda|cpu), `keep_warm_s`, `type_delay_ms`.
+
+## 11. December 2026 Accuracy, GPU & Reliability Overhaul
+- **Root causes found**:
+  1. `~/.config/systemd/user/typefree.service` still had a stale June 26
+     `Environment=CUDA_VISIBLE_DEVICES=` line, silently forcing Whisper onto CPU
+     `int8` (`beam_size=1` greedy) instead of the RTX 3050 GPU.
+  2. `condition_on_previous_text=True` + loosened `compression_ratio_threshold=2.8`
+     + `no_speech_threshold=0.3` caused runaway repetition loops on >30s audio
+     and noisy high-temperature fallbacks.
+  3. GPU warmup ran with `vad_filter=True` on zeros, so Silero VAD skipped the
+     buffer and left the first real dictation to pay CUDA/cuBLAS init cost.
+  4. `find_keyboards()` was also opening `ydotoold virtual device`, lacked
+     hotplug re-scanning, and `ydotool` dropped non-ASCII typographic quotes/dashes.
+- **Fixes**:
+  - `condition_on_previous_text=False`, restored `compression_ratio_threshold=2.4`,
+    `log_prob_threshold=-1.0`, `no_speech_threshold=0.6`, tuned Silero VAD
+    (`threshold=0.35`, `min_silence_duration_ms=500`, `speech_pad_ms=350`),
+    added 200ms trailing silence pad + DC-offset removal.
+  - Real CUDA warmup (`vad_filter=False`), smart `compute_type="auto"`
+    (`int8_float16` first for `large`/`medium`, `float16` for smaller models),
+    and fixed `_is_cache_miss()` so CUDA errors don't trigger false HF downloads.
+  - Excluded `ydotoold`/virtual devices in `find_keyboards()`, added hotplug
+    rescanning in `_evdev_loop`, multi-modifier set tracking, clean `SIGTERM`/Quit
+    worker cleanup, `ydotool` ASCII normalization + clipboard rescue on failure.
+  - Added `tests/test_typefree.py` (11 unit tests) and removed the stale
+    `CUDA_VISIBLE_DEVICES=` from the installed service unit; switched local
+    `config.json` model to `large-v3-turbo` (already cached).
