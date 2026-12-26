@@ -111,6 +111,30 @@ class TestKeyStateAndOutput(unittest.TestCase):
         d._on_key(ecodes.KEY_RIGHTCTRL, 0)
         d._stop_and_transcribe.assert_called_once()
 
+    def test_leftctrl_chord_cancels_before_grace(self):
+        d = self._make_daemon(hotkey="leftctrl", modifier="none", mode="hold", chord_grace_ms=200)
+        d._on_key(ecodes.KEY_LEFTCTRL, 1)
+        self.assertIsNotNone(d._pending_timer)
+        d._on_key(ecodes.KEY_C, 1)  # Ctrl+C
+        self.assertIsNone(d._pending_timer)
+        d._start.assert_not_called()
+
+    def test_leftctrl_cancels_active_recording_on_chord(self):
+        d = self._make_daemon(hotkey="leftctrl", modifier="none", mode="hold", chord_grace_ms=0)
+        d.recording = True
+        d._cancel_recording = MagicMock()
+        d._on_key(ecodes.KEY_V, 1)  # Ctrl+V
+        d._cancel_recording.assert_called_once()
+
+    def test_post_process_text_fillers_and_replacements(self):
+        cfg = {
+            "filter_filler_words": True,
+            "spoken_punctuation": True,
+            "replacements": {"type free": "Typefree"},
+        }
+        out = typefree.post_process_text("Um, hello comma uh type free period", cfg)
+        self.assertEqual(out, "hello, Typefree.")
+
     def test_type_text_failure_rescues_to_clipboard(self):
         d = self._make_daemon(type_out=True)
         d._have_ydotool = True

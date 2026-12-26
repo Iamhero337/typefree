@@ -326,3 +326,28 @@ immediately, e.g. the verification we used:
   - Added `tests/test_typefree.py` (11 unit tests) and removed the stale
     `CUDA_VISIBLE_DEVICES=` from the installed service unit; switched local
     `config.json` model to `large-v3-turbo` (already cached).
+
+## 12. December 26, 2026 UX, Chord Protection & Post-Processing
+- **Bare-modifier hotkeys & chord protection**:
+  - Added `leftctrl`, `leftalt`, and `leftshift` to `KEYCODE` and `KEY_LABELS`.
+  - Added `cancel_on_other_key` (default `True`) and `chord_grace_ms` (default
+    `180` ms) so holding a bare modifier like `leftctrl` in `hold` mode waits
+    briefly before starting and cancels immediately if another key is pressed
+    (preserving `Ctrl+C`, `Ctrl+V`, etc.).
+- **MPRIS media auto-pause**:
+  - Added `pause_media` (default `True`) using `playerctl` to pause active
+    players when recording starts and resume only those players on stop, cancel,
+    or shutdown.
+- **Text post-processing (`post_process_text`)**:
+  - Added `filter_filler_words` (default `True`, strips hesitation fillers like
+    "um"/"uh" and cleans orphaned punctuation), `spoken_punctuation` (default
+    `False`, converts "comma"/"period"/"new line"/etc.), and `replacements`
+    (case-insensitive word/phrase map).
+- **Permanent warm / prewarm & tray signals**:
+  - `keep_warm_s < 0` keeps the Whisper worker loaded permanently;
+    `prewarm_on_start` (default `False`, auto-enabled when `keep_warm_s < 0`)
+    loads the model at daemon startup.
+  - Added a 300 ms `QTimer` in the PyQt5 tray loop so `SIGTERM`/`SIGINT`
+    handlers fire promptly.
+- **Tests**: expanded `tests/test_typefree.py` to 14 unit tests (added chord
+  grace/cancel and `post_process_text` coverage).

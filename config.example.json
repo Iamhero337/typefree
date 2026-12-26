@@ -13,8 +13,15 @@
   "device": "auto",
   "compute_type": "auto",
   "keep_warm_s": 300,
+  "prewarm_on_start": false,
   "type_delay_ms": 1,
   "vad_threshold": 0.35,
   "initial_prompt": "",
-  "hotwords": ""
+  "hotwords": "",
+  "cancel_on_other_key": true,
+  "chord_grace_ms": 180,
+  "pause_media": true,
+  "filter_filler_words": true,
+  "spoken_punctuation": false,
+  "replacements": {}
 }

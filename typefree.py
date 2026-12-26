@@ -14,6 +14,7 @@ Hotkey modes:
 Configured via ~/.config/typefree/config.json or environment variables.
 """
 import os
+import re
 import sys
 import json
 import time
@@ -60,12 +61,20 @@ DEFAULT_CONFIG = {
     "device": "auto",       # auto | cuda | cpu  (auto = GPU when available)
     "compute_type": "auto", # auto | float16 | int8_float16 | int8
     "keep_warm_s": 300,     # keep the model loaded this long after a dictation
-                            # (instant repeat dictations); 0 = free RAM at once
+                            # (instant repeat dictations); 0 = free RAM at once;
+                            # < 0 = keep loaded permanently
+    "prewarm_on_start": False,  # load model immediately at daemon startup
     "type_delay_ms": 1,     # per-key delay for ydotool (its default, 20, types
                             # only ~25 chars/s — a long dictation took 15 s+)
     "vad_threshold": 0.35,  # Silero VAD speech sensitivity (0.1-0.9; lower catches softer speech)
     "initial_prompt": "",   # optional vocabulary/style prompt for Whisper
     "hotwords": "",         # optional domain hotwords for faster-whisper
+    "cancel_on_other_key": True,  # bare modifier hotkeys (e.g. leftctrl) cancel on chords like Ctrl+C
+    "chord_grace_ms": 180,  # delay before starting bare-modifier hold dictation
+    "pause_media": True,    # auto-pause playing MPRIS media while recording
+    "filter_filler_words": True,  # strip hesitation fillers ("um", "uh", etc.)
+    "spoken_punctuation": False,  # convert "comma", "period", etc. to symbols
+    "replacements": {},     # case-insensitive word/phrase replacement map
 }
 
 # freedesktop sound cues (played via paplay / pw-play).
@@ -99,8 +108,10 @@ KEYCODE = {
     # Non-character keys usable as a standalone hotkey (modifier = none).
     # Handy when the F-row needs Fn to reach (media-key keyboards) — these need
     # no Fn and still type nothing. "rightctrl" is the ergonomic default.
-    "rightctrl": ecodes.KEY_RIGHTCTRL, "rightalt": ecodes.KEY_RIGHTALT,
-    "rightshift": ecodes.KEY_RIGHTSHIFT, "menu": ecodes.KEY_COMPOSE,
+    "leftctrl": ecodes.KEY_LEFTCTRL, "rightctrl": ecodes.KEY_RIGHTCTRL,
+    "leftalt": ecodes.KEY_LEFTALT, "rightalt": ecodes.KEY_RIGHTALT,
+    "leftshift": ecodes.KEY_LEFTSHIFT, "rightshift": ecodes.KEY_RIGHTSHIFT,
+    "menu": ecodes.KEY_COMPOSE,
     "capslock": ecodes.KEY_CAPSLOCK, "insert": ecodes.KEY_INSERT,
     "home": ecodes.KEY_HOME, "end": ecodes.KEY_END,
     "pageup": ecodes.KEY_PAGEUP, "pagedown": ecodes.KEY_PAGEDOWN,
@@ -116,11 +127,20 @@ MODIFIERS = {
     "none": set(),
 }
 
+MODIFIER_KEYS = {
+    ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL,
+    ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT,
+    ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT,
+    ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA,
+}
+
 # Pretty names for keys that shouldn't be shown as a bare uppercase token
 # (used in the "ready" log line, toast, and tray tooltip).
 KEY_LABELS = {
-    "rightctrl": "Right Ctrl", "rightalt": "Right Alt",
-    "rightshift": "Right Shift", "menu": "Menu", "capslock": "Caps Lock",
+    "leftctrl": "Left Ctrl", "rightctrl": "Right Ctrl",
+    "leftalt": "Left Alt", "rightalt": "Right Alt",
+    "leftshift": "Left Shift", "rightshift": "Right Shift",
+    "menu": "Menu", "capslock": "Caps Lock",
     "pageup": "Page Up", "pagedown": "Page Down", "scrolllock": "Scroll Lock",
     "printscreen": "Print Screen", "space": "Space",
 }
@@ -160,6 +180,52 @@ _YDOTOOL_CHAR_MAP = str.maketrans({
     "\u2013": "-", "\u2014": "--", "\u2212": "-",
     "\u2026": "...", "\u00a0": " ", "\u202f": " ", "\u2022": "-",
 })
+
+
+_FILLER_RE = re.compile(
+    r"(?:^|(?<=\s)|(?<=[\"'(\[]))"
+    r"(?:u+h+m*|u+m+|e+r+m*|a+h+|h+m+)"
+    r"(?=$|[\s,.;:!?\"')\]])",
+    re.IGNORECASE,
+)
+_SPOKEN_PUNCT = (
+    (re.compile(r"\b(?:new line|newline)\b", re.IGNORECASE), "\n"),
+    (re.compile(r"\bexclamation (?:mark|point)\b", re.IGNORECASE), "!"),
+    (re.compile(r"\bquestion mark\b", re.IGNORECASE), "?"),
+    (re.compile(r"\bopen paren(?:thesis)?\b", re.IGNORECASE), "("),
+    (re.compile(r"\bclose paren(?:thesis)?\b", re.IGNORECASE), ")"),
+    (re.compile(r"\bsemicolon\b", re.IGNORECASE), ";"),
+    (re.compile(r"\bcolon\b", re.IGNORECASE), ":"),
+    (re.compile(r"\bcomma\b", re.IGNORECASE), ","),
+    (re.compile(r"\bperiod\b", re.IGNORECASE), "."),
+)
+
+
+def post_process_text(text, cfg):
+    """Apply optional spoken punctuation, custom replacements, and filler cleanup."""
+    if not text:
+        return text
+    out = text
+    if cfg.get("spoken_punctuation"):
+        for pat, sym in _SPOKEN_PUNCT:
+            out = pat.sub(sym, out)
+        out = re.sub(r"\s+([.,!?;:)])", r"\1", out)
+        out = re.sub(r"\(\s+", "(", out)
+        out = re.sub(r" *\n *", "\n", out)
+    replacements = cfg.get("replacements") or {}
+    if isinstance(replacements, dict) and replacements:
+        for src, dst in sorted(replacements.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if src:
+                out = re.sub(rf"\b{re.escape(src)}\b", str(dst), out, flags=re.IGNORECASE)
+    if cfg.get("filter_filler_words", True):
+        # Remove fillers and clean orphaned punctuation/whitespace
+        out = _FILLER_RE.sub("", out)
+        out = re.sub(r"\s+([,.;:!?])", r"\1", out)
+        out = re.sub(r"([,;:])\s*([.!?])", r"\2", out)
+        out = re.sub(r",\s*,+", ",", out)
+        out = re.sub(r"^\s*[,.;:]+\s*", "", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
 
 
 def normalize_for_ydotool(text):
@@ -323,7 +389,8 @@ def transcription_worker(cfg, conn):
 
     keep_warm = float(cfg.get("keep_warm_s", 300))
     # Before the first job the user may still be talking, so wait generously.
-    timeout = max(keep_warm, 300.0)
+    # keep_warm < 0 means keep loaded permanently (poll(None) never times out).
+    timeout = None if keep_warm < 0 else max(keep_warm, 300.0)
     while True:
         try:
             if not conn.poll(timeout):
@@ -347,9 +414,9 @@ def transcription_worker(cfg, conn):
                 conn.send(("error", job_id, str(e)))
             except OSError:
                 return
-        timeout = keep_warm
-        if timeout <= 0:
+        if keep_warm == 0:
             return
+        timeout = None if keep_warm < 0 else keep_warm
 
 
 class Transcriber:
@@ -605,6 +672,9 @@ class Typefree:
         self.mods = MODIFIERS.get(cfg["modifier"], MODIFIERS["alt"])
         self.mode = cfg["mode"]
         self._held_mods = set()
+        self._state_lock = threading.Lock()
+        self._pending_timer = None
+        self._paused_players = []
         self.recording = False
         self.busy = False
         self.paused = False
@@ -617,6 +687,7 @@ class Typefree:
         self._have_xclip = shutil.which("xclip") is not None
         self._notify_bin = shutil.which("notify-send")
         self._play_bin = shutil.which("paplay") or shutil.which("pw-play")
+        self._playerctl_bin = shutil.which("playerctl")
 
     # ---- user feedback (toast + sound) ---------------------------------
     def _notify(self, title, body="", urgency="normal"):
@@ -725,6 +796,82 @@ class Typefree:
         verb = "Press" if self.mode == "toggle" else "Hold"
         return f"{verb} {combo} to dictate"
 
+    def _pause_media(self):
+        """Pause currently playing MPRIS media players (best-effort, non-blocking)."""
+        if not (self.cfg.get("pause_media", True) and self._playerctl_bin):
+            return
+        try:
+            res = subprocess.run(
+                [self._playerctl_bin, "-l"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=0.4,
+            )
+            players = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+            paused = []
+            for p in players:
+                st = subprocess.run(
+                    [self._playerctl_bin, f"--player={p}", "status"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, timeout=0.3,
+                )
+                if st.stdout.strip() == "Playing":
+                    subprocess.Popen(
+                        [self._playerctl_bin, f"--player={p}", "pause"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    paused.append(p)
+            self._paused_players = paused
+        except Exception as e:
+            log.debug("media pause failed: %s", e)
+
+    def _resume_media(self):
+        """Resume only the MPRIS players we paused."""
+        players = self._paused_players
+        self._paused_players = []
+        if not (players and self._playerctl_bin):
+            return
+        for p in players:
+            try:
+                subprocess.Popen(
+                    [self._playerctl_bin, f"--player={p}", "play"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                log.debug("media resume failed: %s", e)
+
+    def _cancel_pending(self):
+        with self._state_lock:
+            t = self._pending_timer
+            self._pending_timer = None
+        if t is not None:
+            t.cancel()
+            return True
+        return False
+
+    def _commit_pending_start(self):
+        with self._state_lock:
+            if self._pending_timer is None:
+                return
+            self._pending_timer = None
+        self._start()
+
+    def _cancel_recording(self):
+        """Abort an active recording silently (e.g. when a modifier becomes a chord)."""
+        self._cancel_pending()
+        if not self.recording:
+            return
+        self.recording = False
+        log.info("⏹️  recording cancelled (hotkey chord)")
+        try:
+            self.recorder.stop()
+        except Exception:
+            pass
+        self._resume_media()
+        self._set_state("paused" if self.paused else "idle")
+        self._notify("🎤 Typefree ready", self._prompt_hint(
+            KEY_LABELS.get(self.cfg["hotkey"], self.cfg["hotkey"].upper())
+        ))
+
     def _start(self):
         if self.recording:
             return
@@ -735,11 +882,13 @@ class Typefree:
         self.recording = True
         self._rec_t0 = time.monotonic()
         log.info("🎙️  recording...")
+        self._pause_media()
         try:
             self.recorder.start()
         except Exception as e:
             log.error("could not start mic: %s", e)
             self.recording = False
+            self._resume_media()
             self._notify("🎤 Mic error", str(e), urgency="critical")
             self._play("empty")
             return
@@ -772,6 +921,7 @@ class Typefree:
         self.busy = True
         held_s = time.monotonic() - self._rec_t0
         log.info("⏹️  transcribing...")
+        self._resume_media()
         self._set_state("busy")
         self._notify("⏳ Transcribing…", "")
 
@@ -801,7 +951,7 @@ class Typefree:
                 pad = np.zeros(self.cfg["sample_rate"] // 5, dtype=np.float32)
                 padded = np.concatenate([audio, pad])
                 t = time.monotonic()
-                text = self.transcriber.transcribe(padded)
+                text = post_process_text(self.transcriber.transcribe(padded), self.cfg)
                 log.info("transcription took %.2fs", time.monotonic() - t)
                 if not text:
                     rms = float(np.sqrt(np.mean(audio * audio)))
@@ -830,9 +980,12 @@ class Typefree:
         threading.Thread(target=work, daemon=True).start()
 
     # ---- key handling ---------------------------------------------------
+    def _uses_bare_modifier(self):
+        return not self.mods and self.key in MODIFIER_KEYS
+
     def _on_key(self, code, value):
         # value: 1=down, 0=up, 2=autorepeat
-        if self.paused and not self.recording:
+        if self.paused and not self.recording and self._pending_timer is None:
             return
         if code in self.mods:
             if value == 0:
@@ -841,14 +994,42 @@ class Typefree:
                 self._held_mods.add(code)
             return
         if code != self.key:
+            # Bare modifier hotkey (e.g. Left Ctrl): any other key pressed down
+            # turns it into a normal shortcut (Ctrl+C, Ctrl+V, etc.), so cancel.
+            if (
+                value == 1
+                and self.mode == "hold"
+                and self._uses_bare_modifier()
+                and self.cfg.get("cancel_on_other_key", True)
+            ):
+                if self._cancel_pending():
+                    return
+                if self.recording:
+                    self._cancel_recording()
             return
 
         mod_ok = bool(self._held_mods) or not self.mods  # "none" modifier
         if self.mode == "hold":
             if value == 1 and mod_ok:
-                self._start()
-            elif value == 0 and self.recording:
-                self._stop_and_transcribe()
+                grace_ms = int(self.cfg.get("chord_grace_ms", 180))
+                if (
+                    self._uses_bare_modifier()
+                    and self.cfg.get("cancel_on_other_key", True)
+                    and grace_ms > 0
+                ):
+                    with self._state_lock:
+                        if self._pending_timer is None and not self.recording:
+                            t = threading.Timer(grace_ms / 1000.0, self._commit_pending_start)
+                            t.daemon = True
+                            self._pending_timer = t
+                            t.start()
+                else:
+                    self._start()
+            elif value == 0:
+                if self._cancel_pending():
+                    return
+                if self.recording:
+                    self._stop_and_transcribe()
         else:  # toggle
             if value == 1 and mod_ok:
                 if self.recording:
@@ -858,10 +1039,12 @@ class Typefree:
 
     def shutdown(self):
         """Clean up active audio stream and transcription worker on exit."""
+        self._cancel_pending()
         try:
             self.recorder.stop()
         except Exception:
             pass
+        self._resume_media()
         try:
             self.transcriber._kill()
         except Exception:
@@ -897,6 +1080,11 @@ class Typefree:
 
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
+
+        keep_warm = float(self.cfg.get("keep_warm_s", 300))
+        if self.cfg.get("prewarm_on_start", keep_warm < 0):
+            log.info("prewarming model on startup (keep_warm_s=%s)...", self.cfg.get("keep_warm_s"))
+            self.transcriber.prewarm()
 
         # Optional system-tray icon. Qt must own the main thread, so when the
         # tray is up the evdev loop runs in a background thread; otherwise the
@@ -984,7 +1172,7 @@ class Typefree:
             from PyQt5.QtGui import (
                 QPixmap, QPainter, QColor, QBrush, QPen, QIcon,
             )
-            from PyQt5.QtCore import Qt, QObject, pyqtSignal
+            from PyQt5.QtCore import Qt, QObject, QTimer, pyqtSignal
         except Exception as e:
             log.warning("tray disabled (PyQt5 unavailable): %s", e)
             return None
@@ -1076,6 +1264,10 @@ class Typefree:
                 os._exit(0)
 
             def run(self):
+                # Wake Qt periodically so Python SIGTERM/SIGINT handlers fire promptly.
+                tick = QTimer()
+                tick.timeout.connect(lambda: None)
+                tick.start(300)
                 self.app.exec_()
 
         try:

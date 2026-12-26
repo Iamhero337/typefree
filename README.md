@@ -102,7 +102,7 @@ Edit `~/.config/typefree/config.json`:
 ```json
 {
   "hotkey": "rightctrl",  // letter, "space", "f1".."f12", or a non-letter key
-                          // like "rightctrl"/"rightalt"/"menu"/"pause"
+                          // like "rightctrl"/"leftctrl"/"rightalt"/"menu"/"pause"
   "modifier": "none",     // alt | ctrl | shift | super | none
   "mode": "hold",         // hold = hold-to-talk | toggle = press on/off
   "model": "base",        // tiny | base | small | medium | large | large-v3-turbo
@@ -113,12 +113,19 @@ Edit `~/.config/typefree/config.json`:
   "device": "auto",       // auto (GPU if available) | cuda | cpu
   "compute_type": "auto", // auto | float16 | int8_float16 | int8
   "keep_warm_s": 300,     // keep the model loaded this long after a dictation;
-                          // 0 = free the memory right away (a bit slower)
+                          // 0 = free memory right away; < 0 = keep loaded permanently
+  "prewarm_on_start": false, // load the Whisper model immediately on daemon startup
   "type_delay_ms": 1,     // per-key typing delay; raise to 5-10 if an app
                           // drops characters
   "vad_threshold": 0.35,  // Silero VAD sensitivity (lower catches softer speech)
   "initial_prompt": "",   // optional vocabulary/style prompt for Whisper
-  "hotwords": ""          // optional domain hotwords for faster-whisper
+  "hotwords": "",         // optional domain hotwords for faster-whisper
+  "cancel_on_other_key": true, // bare modifier hotkeys (e.g. leftctrl) cancel on chords like Ctrl+C
+  "chord_grace_ms": 180,  // delay before starting bare-modifier hold dictation
+  "pause_media": true,    // auto-pause playing MPRIS media while recording (via playerctl)
+  "filter_filler_words": true, // strip hesitation fillers ("um", "uh", etc.)
+  "spoken_punctuation": false, // convert "comma", "period", etc. to symbols
+  "replacements": {}      // case-insensitive word/phrase replacement map
 }
 ```
 
@@ -136,6 +143,11 @@ systemctl --user restart typefree.service
 **Tips**
 - Want push-to-toggle instead of push-to-talk? Set `"mode": "toggle"` (press
   once to start, again to stop).
+- Prefer **Left Ctrl**? Set `"hotkey": "leftctrl"` — `cancel_on_other_key` and
+  `chord_grace_ms` (180 ms) automatically cancel dictation if you press another
+  key (so `Ctrl+C`, `Ctrl+V`, etc. keep working normally).
+- Media playback (Spotify, browser, etc.) is paused automatically during
+  dictation when `playerctl` is installed (`"pause_media": true`).
 - More accuracy? Use `"model": "small"` or `"medium"` (slower, larger download).
 - The hotkey is chosen during install and stored in `config.json` (the service
   unit no longer hardcodes it). The env vars `TYPEFREE_HOTKEY`,
