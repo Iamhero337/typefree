@@ -12,7 +12,7 @@
   "sample_rate": 16000,
   "device": "auto",
   "compute_type": "auto",
-  "keep_warm_s": 300,
+  "keep_warm_s": 0,
   "prewarm_on_start": false,
   "type_delay_ms": 1,
   "vad_threshold": 0.35,

@@ -351,3 +351,36 @@ immediately, e.g. the verification we used:
     handlers fire promptly.
 - **Tests**: expanded `tests/test_typefree.py` to 14 unit tests (added chord
   grace/cancel and `post_process_text` coverage).
+
+## 13. December 30, 2026 Return to On-Demand Unload (`keep_warm_s: 0`)
+- **The Problem**: With `keep_warm_s: -1` and `prewarm_on_start: true` in the
+  local `config.json`, `large-v3-turbo` stayed permanently loaded in the worker
+  process (~1.76 GB RAM even when idle at login).
+- **Fixes**:
+  - Set local `~/.config/typefree/config.json` to `"keep_warm_s": 0` and
+    `"prewarm_on_start": false` so the worker loads on hotkey press,
+    transcribes, and exits immediately to return 100% of model RAM/VRAM.
+  - Updated `DEFAULT_CONFIG["keep_warm_s"]` and `config.example.json` default
+    from `300` to `0`, and added immediate worker cleanup (`_kill_if_not_kept_warm`)
+    on chord cancel, dead-mic abort, and too-short recordings.
+  - Updated `README.md`, `architecture.md`, and `memory.md` to reflect the
+    on-demand load → transcribe → unload lifecycle.
+
+## 14. December 30, 2026 Corrupt-Cache Hang Fix & English-Only Model Switch
+- **Root Cause ("Still transcribing…" hang)**:
+  - A reboot interrupted `faster-whisper`'s download of `large-v3-turbo`,
+    leaving a 3.7 MB snapshot with no `model.bin`.
+  - `_is_cache_miss()` didn't match `"Unable to open file 'model.bin'"`, so
+    Typefree fell back to `openai-whisper` and silently downloaded a 1.3 GB
+    `.pt` file while holding `self.busy = True` ("Still transcribing…").
+- **Fixes**:
+  - Updated `_is_cache_miss()` in `typefree.py` to match `"unable to open file"`
+    and `"model.bin"` so incomplete caches trigger a clean `faster-whisper`
+    re-download (added unit test in `tests/test_typefree.py`).
+  - Switched local `~/.config/typefree/config.json` to **`distil-medium.en`**
+    (394M params, 2 decoder layers, ~6.8× faster than Large, better English
+    accuracy than `small.en` and Telegram `TinyASR`), cleared the broken
+    `large-v3-turbo` HF snapshot + 1.3 GB `~/.cache/whisper/large-v3-turbo.pt`,
+    and pre-downloaded `distil-medium.en` once.
+  - Documented the English STT comparison (`distil-medium.en`, `distil-small.en`,
+    Telegram `TinyASR`, `Moonshine`, `Parakeet TDT 0.6B`) in `README.md`.

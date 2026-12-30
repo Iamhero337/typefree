@@ -60,9 +60,9 @@ DEFAULT_CONFIG = {
     "sample_rate": 16000,
     "device": "auto",       # auto | cuda | cpu  (auto = GPU when available)
     "compute_type": "auto", # auto | float16 | int8_float16 | int8
-    "keep_warm_s": 300,     # keep the model loaded this long after a dictation
-                            # (instant repeat dictations); 0 = free RAM at once;
-                            # < 0 = keep loaded permanently
+    "keep_warm_s": 0,       # keep the model loaded this long after a dictation
+                            # 0 = load per dictation and unload immediately;
+                            # > 0 = keep warm N s; < 0 = keep loaded permanently
     "prewarm_on_start": False,  # load model immediately at daemon startup
     "type_delay_ms": 1,     # per-key delay for ydotool (its default, 20, types
                             # only ~25 chars/s — a long dictation took 15 s+)
@@ -166,9 +166,9 @@ def load_config():
 # ---- transcription worker (separate process) ------------------------------
 # The model lives in a child process so the daemon itself stays tiny (~100 MB):
 # PyTorch/CTranslate2 never give their memory back to the OS, but a process
-# exit does. For speed, the worker is started the moment you *press* the hotkey
-# (the model loads while you speak), and it stays warm for `keep_warm_s`
-# seconds after each dictation so back-to-back dictations are instant.
+# exit does. The worker starts the moment you *press* the hotkey (loading while
+# you speak) and exits immediately after transcription when `keep_warm_s` is 0
+# (default), or stays warm for `keep_warm_s` seconds for repeat dictations.
 
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
 
@@ -255,7 +255,7 @@ def _resolve_cuda_computes(cfg):
 
 
 def _is_cache_miss(err):
-    """True when local_files_only failed because the model isn't cached yet."""
+    """True when local_files_only failed because the model isn't cached or is incomplete."""
     name = type(err).__name__
     msg = str(err).lower()
     return (
@@ -263,6 +263,8 @@ def _is_cache_miss(err):
         or "LocalEntryNotFound" in name
         or "local_files_only" in msg
         or "cannot find the requested files" in msg
+        or "unable to open file" in msg
+        or "model.bin" in msg
     )
 
 
@@ -387,7 +389,7 @@ def transcription_worker(cfg, conn):
     log.info("model ready in %.1fs: %s", time.monotonic() - t0, desc)
     conn.send(("ready", None, desc))
 
-    keep_warm = float(cfg.get("keep_warm_s", 300))
+    keep_warm = float(cfg.get("keep_warm_s", 0))
     # Before the first job the user may still be talking, so wait generously.
     # keep_warm < 0 means keep loaded permanently (poll(None) never times out).
     timeout = None if keep_warm < 0 else max(keep_warm, 300.0)
@@ -855,6 +857,10 @@ class Typefree:
             self._pending_timer = None
         self._start()
 
+    def _kill_if_not_kept_warm(self):
+        if float(self.cfg.get("keep_warm_s", 0)) == 0:
+            self.transcriber._kill()
+
     def _cancel_recording(self):
         """Abort an active recording silently (e.g. when a modifier becomes a chord)."""
         self._cancel_pending()
@@ -866,6 +872,7 @@ class Typefree:
             self.recorder.stop()
         except Exception:
             pass
+        self._kill_if_not_kept_warm()
         self._resume_media()
         self._set_state("paused" if self.paused else "idle")
         self._notify("🎤 Typefree ready", self._prompt_hint(
@@ -932,6 +939,7 @@ class Typefree:
                     # held long enough for audio to flow, yet none came:
                     # the mic is dead, not the user too quick
                     log.info("(no audio from microphone)")
+                    self._kill_if_not_kept_warm()
                     self._notify("🎤 Microphone not giving audio",
                                  "Check your sound settings, or reboot if "
                                  "the sound card failed", urgency="critical")
@@ -939,6 +947,7 @@ class Typefree:
                     return
                 if audio is None or len(audio) < self.cfg["sample_rate"] // 4:
                     log.info("(too short / nothing recorded)")
+                    self._kill_if_not_kept_warm()
                     self._notify("🤚 Too short", "Hold the key while you speak")
                     self._play("empty")
                     return
@@ -1081,7 +1090,7 @@ class Typefree:
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
 
-        keep_warm = float(self.cfg.get("keep_warm_s", 300))
+        keep_warm = float(self.cfg.get("keep_warm_s", 0))
         if self.cfg.get("prewarm_on_start", keep_warm < 0):
             log.info("prewarming model on startup (keep_warm_s=%s)...", self.cfg.get("keep_warm_s"))
             self.transcriber.prewarm()

@@ -42,6 +42,7 @@ class TestNormalizationAndConfig(unittest.TestCase):
         self.assertTrue(typefree._is_cache_miss(FileNotFoundError("missing")))
         LocalEntryNotFoundError = type("LocalEntryNotFoundError", (Exception,), {})
         self.assertTrue(typefree._is_cache_miss(LocalEntryNotFoundError("not cached")))
+        self.assertTrue(typefree._is_cache_miss(RuntimeError("Unable to open file 'model.bin' in model '/tmp/snap'")))
         self.assertFalse(typefree._is_cache_miss(RuntimeError("CUDA out of memory")))
 
 

@@ -91,10 +91,22 @@ input subsystem, which works the same on X11 and Wayland.
   callback while the hotkey is held, then converts to int16 WAV.
 - Runs in the **user** session so it reaches PipeWire/Pulse normally.
 
-### 3.5 Speech → text: OpenAI **Whisper** (local)
+### 3.5 Speech → text: **Whisper** (local, on-demand worker)
 - Fully offline; the model downloads once (~150 MB for `base`) to `~/.cache`.
-- `base` is the default (good speed/accuracy). `small`/`medium`/`large` are more
-  accurate but slower and larger. Configurable.
+- Uses `faster-whisper` (CUDA when available, CPU `int8` fallback) with an
+  `openai-whisper` fallback.
+- Runs in a separate spawned `multiprocessing.Process` worker so the daemon
+  stays tiny (~100 MB idle). The worker starts on hotkey press (loading while
+  you speak), transcribes, and **exits immediately after transcription** when
+  `keep_warm_s` is `0` (default) so the OS reclaims 100% of model RAM/VRAM.
+  Cancelled/too-short recordings also kill the prewarmed worker immediately.
+- `base` is the default (good speed/accuracy). For English-only dictation,
+  `distil-medium.en` (394M, 2 decoder layers, ~6.8× faster than Large) or
+  `distil-small.en` (166M, ~350 MB INT8) are drop-in upgrades; `small`/`medium`/
+  `large-v3-turbo` cover multilingual needs.
+- `_is_cache_miss()` treats missing/corrupt `model.bin` snapshots (e.g. from an
+  interrupted download) as cache misses so `faster-whisper` re-downloads cleanly
+  instead of falling back silently to `openai-whisper`.
 - Language is fixed (`en` by default) or `"auto"` to detect.
 
 ## 4. Process & service model

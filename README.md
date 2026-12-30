@@ -55,8 +55,9 @@ kernel instead:
   runs in a separate worker process that starts loading the moment you *press* the
   hotkey (so it's ready by the time you release), transcribes on your NVIDIA GPU if
   you have one ([faster-whisper](https://github.com/SYSTRAN/faster-whisper)), and
-  exits after `keep_warm_s` idle seconds to give the memory back. Text typically
-  appears well under a second after you release the key.
+  exits immediately after transcription by default (`keep_warm_s: 0`) to return
+  all model RAM/VRAM to the OS (or stays warm for `keep_warm_s` seconds if set).
+  Text typically appears well under a second after you release the key.
 
 ## Install
 
@@ -105,15 +106,15 @@ Edit `~/.config/typefree/config.json`:
                           // like "rightctrl"/"leftctrl"/"rightalt"/"menu"/"pause"
   "modifier": "none",     // alt | ctrl | shift | super | none
   "mode": "hold",         // hold = hold-to-talk | toggle = press on/off
-  "model": "base",        // tiny | base | small | medium | large | large-v3-turbo
+  "model": "base",        // tiny | base | small.en | distil-small.en | distil-medium.en | medium | large-v3-turbo
   "language": "en",       // language code, or "auto" to detect
   "type_out": true,       // type at the cursor
   "clipboard": true,      // also copy to clipboard
   "sample_rate": 16000,
   "device": "auto",       // auto (GPU if available) | cuda | cpu
   "compute_type": "auto", // auto | float16 | int8_float16 | int8
-  "keep_warm_s": 300,     // keep the model loaded this long after a dictation;
-                          // 0 = free memory right away; < 0 = keep loaded permanently
+  "keep_warm_s": 0,       // 0 = load on demand & unload immediately (lowest RAM);
+                          // > 0 = keep warm N s; < 0 = keep loaded permanently
   "prewarm_on_start": false, // load the Whisper model immediately on daemon startup
   "type_delay_ms": 1,     // per-key typing delay; raise to 5-10 if an app
                           // drops characters
@@ -139,6 +140,20 @@ Apply changes:
 ```bash
 systemctl --user restart typefree.service
 ```
+
+### English-Only Model Comparison & Alternatives
+
+For English-only dictation, `distil-medium.en` is the recommended drop-in sweet
+spot in `faster-whisper` (faster than `small.en` with lower WER and zero extra
+runtime dependencies):
+
+| Model | Footprint / RAM | Speed | English Quality | Typefree Fit |
+|---|---|---|---|---|
+| **`distil-medium.en`** (recommended) | ~394M params (~0.8–1.5 GB) | ~6.8× faster than Large (2 decoder layers) | Best speed/accuracy balance (~11.1% short-form WER) | Drop-in (`faster-whisper`) |
+| **`distil-small.en`** | ~166M params (~350 MB INT8) | ~5.6× faster than Large | Good (~12.1% short-form WER) | Drop-in (`faster-whisper`) |
+| **Telegram TinyASR** (`TelegramMessenger/TinyASR`) | 30–38 MiB INT4 (~46–100 MB RAM) | 60×–120× RT on CPU | ~7.8% FLEURS / ~13.5% CV17 (≈ Whisper Tiny/Base) | Requires Rust/C FFI wrapper |
+| **Moonshine** | ~27–62M params | Very fast CPU streaming | Trails Distil-Whisper on dense audio | Separate ONNX/HF runtime |
+| **NVIDIA Parakeet TDT 0.6B** | ~600M params (~1.2–2 GB VRAM) | Fastest GPU throughput (>100× RT) | Top-tier (~6% avg WER) | Separate NeMo/ONNX runtime |
 
 **Tips**
 - Want push-to-toggle instead of push-to-talk? Set `"mode": "toggle"` (press
